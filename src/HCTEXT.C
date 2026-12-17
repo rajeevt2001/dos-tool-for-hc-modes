@@ -7,6 +7,7 @@
  * framebuffer. In every other mode it just passes calls to the BIOS.
  *
  * Copyright (c) 2026 rajeevt2001 - MIT License (see LICENSE)
+ * Written by rajeevt2001 with Claude (Anthropic's AI assistant)
  * Build: Turbo C++ 3.0, tiny model:  tcc -mt hctext.c
  */
 #include <dos.h>

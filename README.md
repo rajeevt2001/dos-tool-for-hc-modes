@@ -73,6 +73,11 @@ sets mode 111h, prints test text and saves the framebuffer to `FB.BIN`.
   114h, 115h and 117h (320x200 up to 1024x768, 15/16/32-bit)
 - Real-hardware testing is in progress
 
+## Credits
+
+- **rajeevt2001**: idea, design, testing
+- **Claude** (AI assistant by Anthropic): code, written together with rajeevt2001
+
 ## License
 
 MIT - see [LICENSE](LICENSE).
