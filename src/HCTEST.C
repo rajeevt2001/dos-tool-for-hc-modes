@@ -26,6 +26,7 @@ int main(int argc, char* argv[]) {
 
     tty("HCTEXT test: BIOS teletype output\r\n");
     for (i = 1; i <= 33; i++) { sprintf(line, "Line %d of 33 - scrolling test\r\n", i); tty(line); }
+    tty("Box: \xC9\xCD\xCD\xCD\xCB\xCD\xCD\xCD\xBB \xDA\xC4\xC4\xC2\xC4\xC4\xBF \xB0\xB1\xB2\xDB  Accents: \x82\x85\x87\x8A\x94\x81\r\n");
     printf("This line came through DOS (printf)\n");
     r.x.ax = 0x0200; r.x.bx = 0; r.x.dx = 0x0A14; int86(0x10, &r, &r);   /* row 10 col 20 */
     for (i = 0; i < 15; i++) {
@@ -33,7 +34,7 @@ int main(int argc, char* argv[]) {
         r.x.cx = 1; int86(0x10, &r, &r);
         r.x.ax = 0x0200; r.x.bx = 0; r.x.dx = 0x0A14 + i + 1; int86(0x10, &r, &r);
     }
-    r.x.ax = 0x0200; r.x.bx = 0; r.x.dx = 0x1B00; int86(0x10, &r, &r);   /* row 27 */
+    r.x.ax = 0x0200; r.x.bx = 0; r.x.dx = 0x0300; int86(0x10, &r, &r);   /* row 3 */
     tty("C:\\> _cursor position check");
 
 dump:

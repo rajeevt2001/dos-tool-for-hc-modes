@@ -3,8 +3,8 @@
  *
  * When a 15/16/24/32-bit VESA mode is active, HCTEXT takes over the
  * video BIOS text functions (INT 10h AH=02,03,06,07,08,09,0A,0E,13) and
- * draws characters with the VGA ROM 8x16 font straight into the banked
- * framebuffer. In every other mode it just passes calls to the BIOS.
+ * draws characters with a VGA ROM font (8x8, 8x16 or 9x16, set in
+ * HCTEXT.CFG) straight into the banked framebuffer. In every other mode it just passes calls to the BIOS.
  *
  * Copyright (c) 2026 rajeevt2001 - MIT License (see LICENSE)
  * Written by rajeevt2001 with Claude (Anthropic's AI assistant)
@@ -15,14 +15,15 @@
 #include <string.h>
 #include <stdlib.h>
 
-#define VERSION "0.1"
+#define VERSION "1.1"
 
 unsigned _stklen = 1024;     /* startup stack (install code only) */
-unsigned _heaplen = 256;     /* keeps the stack low, so little stays resident */
+unsigned _heaplen = 1024;    /* small (keeps little resident) but enough for fopen */
 
 /* --- Resident data --- */
 char signature[] = "HCTEXT-TSR";
-void interrupt (*old10)(void);
+typedef void interrupt (*vecptr)(void);
+vecptr old10;
 unsigned my_psp;
 
 volatile unsigned char busy = 0;    /* inside our own code: pass calls through */
@@ -41,7 +42,16 @@ unsigned saved_ss, saved_sp;
 unsigned scr_w, scr_h, pitch, bypp, cols, rows, win_seg;
 unsigned long gran;                 /* window granularity in bytes */
 int cur_bank = -1;
-unsigned char far* font;
+/* Font: 8x8, 8x16 or 9x16 (the 8x16 font plus the ROM's 9-dot replacements) */
+#define FONT_8X8  0
+#define FONT_8X16 1
+#define FONT_9X16 2
+unsigned char font_type = FONT_8X16;
+unsigned cell_w = 8, cell_h = 16;
+unsigned char far* font;            /* 8x16, or 8x8 characters 0-127 */
+unsigned char far* font_hi;         /* 8x8 characters 128-255 */
+unsigned char far* alt9;            /* 9x16 replacement table: char, 16 rows; ends with 0 */
+unsigned char relayout = 0;         /* font changed while resident: redo the text grid */
 unsigned char modeinfo[256];
 unsigned long pal[16];              /* the 16 text colours, packed for this mode */
 unsigned char line_buf[5120];       /* one pixel row (1280 x 32-bit) */
@@ -54,6 +64,8 @@ static const unsigned char rgb16[16][3] = {
 };
 
 #define BDA_CURSOR (*(unsigned far*)MK_FP(0x40, 0x50))
+
+void set_grid(void);
 
 /* --- Framebuffer access --- */
 void set_bank(unsigned unit) {
@@ -101,22 +113,36 @@ void fill_buf(unsigned pixels, unsigned long c) {
 }
 
 /* --- Text drawing --- */
+unsigned char far* glyph(unsigned char ch) {
+    if (font_type == FONT_8X8) return (ch < 128) ? font + ch * 8 : font_hi + (ch - 128) * 8;
+    if (font_type == FONT_9X16 && alt9) {
+        unsigned char far* a = alt9;
+        while (*a) {
+            if (*a == ch) return a + 1;
+            a += 17;
+        }
+    }
+    return font + ch * 16;
+}
+
 void draw_char(unsigned col, unsigned row, unsigned char ch, unsigned char attr) {
-    unsigned char far* g = font + ch * 16;
+    unsigned char far* g = glyph(ch);
     unsigned long fg = pal[attr & 15], bg = pal[(attr >> 4) & 15];
+    int line_char = (cell_w == 9 && ch >= 0xC0 && ch <= 0xDF);  /* box drawing: extend into the 9th dot */
     unsigned y, x;
     if (col >= cols || row >= rows) return;
-    for (y = 0; y < 16; y++) {
+    for (y = 0; y < cell_h; y++) {
         unsigned char bits = g[y];
         for (x = 0; x < 8; x++) put_px(line_buf + x * bypp, (bits & (0x80 >> x)) ? fg : bg);
-        vram_io(pix_off(col * 8, row * 16 + y), line_buf, 8 * bypp, 1);
+        if (cell_w == 9) put_px(line_buf + 8 * bypp, (line_char && (bits & 1)) ? fg : bg);
+        vram_io(pix_off(col * cell_w, row * cell_h + y), line_buf, cell_w * bypp, 1);
     }
 }
 
 void fill_cells(unsigned top, unsigned left, unsigned bottom, unsigned right, unsigned char attr) {
-    unsigned y, w = (right - left + 1) * 8;
+    unsigned y, w = (right - left + 1) * cell_w;
     fill_buf(w, pal[(attr >> 4) & 15]);
-    for (y = top * 16; y < (bottom + 1) * 16; y++) vram_io(pix_off(left * 8, y), line_buf, w * bypp, 1);
+    for (y = top * cell_h; y < (bottom + 1) * cell_h; y++) vram_io(pix_off(left * cell_w, y), line_buf, w * bypp, 1);
 }
 
 /* Scroll a window up (dir 1) or down (dir 0) by n lines; n 0 = clear it */
@@ -127,17 +153,17 @@ void scroll(int up, unsigned n, unsigned char attr, unsigned top, unsigned left,
     if (top > bottom || left > right) return;
     h = bottom - top + 1;
     if (n == 0 || n >= h) { fill_cells(top, left, bottom, right, attr); return; }
-    bytes = (right - left + 1) * 8 * bypp;
+    bytes = (right - left + 1) * cell_w * bypp;
     if (up) {
-        for (y = top * 16; y < (bottom + 1 - n) * 16; y++) {
-            vram_io(pix_off(left * 8, y + n * 16), line_buf, bytes, 0);
-            vram_io(pix_off(left * 8, y), line_buf, bytes, 1);
+        for (y = top * cell_h; y < (bottom + 1 - n) * cell_h; y++) {
+            vram_io(pix_off(left * cell_w, y + n * cell_h), line_buf, bytes, 0);
+            vram_io(pix_off(left * cell_w, y), line_buf, bytes, 1);
         }
         fill_cells(bottom + 1 - n, left, bottom, right, attr);
     } else {
-        for (y = (bottom + 1) * 16; y-- > (top + n) * 16; ) {
-            vram_io(pix_off(left * 8, y - n * 16), line_buf, bytes, 0);
-            vram_io(pix_off(left * 8, y), line_buf, bytes, 1);
+        for (y = (bottom + 1) * cell_h; y-- > (top + n) * cell_h; ) {
+            vram_io(pix_off(left * cell_w, y - n * cell_h), line_buf, bytes, 0);
+            vram_io(pix_off(left * cell_w, y), line_buf, bytes, 1);
         }
         fill_cells(top, left, top + n - 1, right, attr);
     }
@@ -147,8 +173,8 @@ void scroll(int up, unsigned n, unsigned char attr, unsigned top, unsigned left,
 void cursor_xor(void) {
     unsigned col = cursor_pos & 0xFF, row = cursor_pos >> 8, y;
     if (col >= cols || row >= rows) return;
-    fill_buf(8, pal[7]);
-    for (y = 14; y < 16; y++) vram_io(pix_off(col * 8, row * 16 + y), line_buf, 8 * bypp, 2);
+    fill_buf(cell_w, pal[7]);
+    for (y = cell_h - 2; y < cell_h; y++) vram_io(pix_off(col * cell_w, row * cell_h + y), line_buf, cell_w * bypp, 2);
 }
 
 void cursor_hide(void) { if (cursor_shown) { cursor_xor(); cursor_shown = 0; } }
@@ -192,10 +218,16 @@ void worker(void) {
     unsigned char ah = g_ax >> 8, al = (unsigned char)g_ax;
     unsigned pos = BDA_CURSOR, i;
     cur_bank = -1;                  /* someone else may have moved the window */
+    if (relayout) {                 /* HCTEXT /F changed the font: start a clean screen */
+        cursor_shown = 0;
+        set_grid();
+        fill_cells(0, 0, rows - 1, cols - 1, 0x07);
+        pos = 0;
+    }
     cursor_hide();
     switch (ah) {
     case 0x02: if ((g_bx >> 8) == 0) BDA_CURSOR = g_dx; break;
-    case 0x03: g_dx = pos; g_cx = 0x0E0F; break;
+    case 0x03: g_dx = pos; g_cx = (cell_h == 8) ? 0x0607 : 0x0E0F; break;
     case 0x06:
     case 0x07:
         scroll(ah == 0x06, al, (unsigned char)(g_bx >> 8), g_cx >> 8, g_cx & 0xFF, g_dx >> 8, g_dx & 0xFF);
@@ -213,6 +245,17 @@ void worker(void) {
     case 0x13: write_string(); break;
     }
     cursor_show();
+}
+
+/* Text grid for the screen size and font, published in the BIOS data area */
+void set_grid(void) {
+    cols = scr_w / cell_w;
+    rows = scr_h / cell_h;
+    *(unsigned far*)MK_FP(0x40, 0x4A) = cols;
+    *(unsigned char far*)MK_FP(0x40, 0x84) = rows - 1;
+    *(unsigned far*)MK_FP(0x40, 0x85) = cell_h;
+    BDA_CURSOR = 0;
+    relayout = 0;
 }
 
 /* Is a hi-colour VESA mode on? Set up for it if so */
@@ -265,12 +308,7 @@ void check_mode(void) {
                  ((unsigned long)(rgb16[i][2] >> (8 - bs)) << bp);
     }
 
-    cols = scr_w / 8;
-    rows = scr_h / 16;
-    *(unsigned far*)MK_FP(0x40, 0x4A) = cols;
-    *(unsigned char far*)MK_FP(0x40, 0x84) = rows - 1;
-    *(unsigned far*)MK_FP(0x40, 0x85) = 16;
-    BDA_CURSOR = 0;
+    set_grid();
     cur_bank = -1;
     active = 1;
 }
@@ -358,19 +396,101 @@ void interrupt int10(unsigned r_bp, unsigned r_di, unsigned r_si, unsigned r_ds,
     }
 }
 
-/* --- Install / unload (not needed once resident, but stays with it) --- */
+/* --- Install / unload / font (not needed once resident, but stays with it) --- */
+static const char* font_names[3] = {"8x8", "8x16", "9x16"};
+char cfg_path[80];
+
 void usage(void) {
     printf("HCTEXT v" VERSION " - DOS text in VESA hi-colour modes\n\n");
-    printf("  HCTEXT      load (stays resident)\n");
-    printf("  HCTEXT /U   unload\n\n");
+    printf("  HCTEXT           load (stays resident)\n");
+    printf("  HCTEXT /F:9x16   set the font: 8x8, 8x16 or 9x16 (saved in HCTEXT.CFG)\n");
+    printf("  HCTEXT /U        unload\n\n");
     printf("Then set a 15/16/24/32-bit VESA mode, e.g.  RESCHANG 111\n");
+}
+
+int parse_font(const char* s) {
+    int i;
+    for (i = 0; i < 3; i++) if (!stricmp(s, font_names[i])) return i;
+    return -1;
+}
+
+/* HCTEXT.CFG lives next to HCTEXT.EXE: one line, FONT=8x16 */
+void set_cfg_path(const char* exe) {
+    char* slash;
+    strcpy(cfg_path, "HCTEXT.CFG");
+    if (!exe || strlen(exe) > sizeof(cfg_path) - 12) return;
+    strcpy(cfg_path, exe);
+    slash = strrchr(cfg_path, '\\');
+    strcpy(slash ? slash + 1 : cfg_path, "HCTEXT.CFG");
+}
+
+/* Plain DOS file calls: stdio would need heap buffers, and the heap is kept tiny */
+int load_cfg(void) {
+    char buf[200], *p, *line;
+    unsigned h, n;
+    int type = FONT_8X16;
+    if (_dos_open(cfg_path, 0, &h)) return -1;
+    if (_dos_read(h, buf, sizeof(buf) - 1, &n)) n = 0;
+    _dos_close(h);
+    buf[n] = 0;
+    for (line = buf; *line; line = p) {
+        char* eq;
+        p = line + strcspn(line, "\r\n");
+        if (*p) *p++ = 0;
+        while (*p == '\r' || *p == '\n') p++;
+        eq = strchr(line, '=');
+        if (!eq || *line == ';') continue;
+        *eq++ = 0;
+        eq[strcspn(eq, " \t")] = 0;
+        if (!stricmp(line, "FONT")) {
+            int t = parse_font(eq);
+            if (t >= 0) type = t;
+            else printf("HCTEXT.CFG: unknown font '%s', using 8x16.\n", eq);
+        }
+    }
+    return type;
+}
+
+void save_cfg(int type) {
+    char buf[100];
+    unsigned h, n;
+    sprintf(buf, "; HCTEXT settings. FONT can be 8x8, 8x16 or 9x16\r\nFONT=%s\r\n", font_names[type]);
+    if (_dos_creat(cfg_path, 0, &h)) { printf("Can't write %s.\n", cfg_path); return; }
+    _dos_write(h, buf, strlen(buf), &n);
+    _dos_close(h);
+}
+
+unsigned char far* rom_font(unsigned bh) {
+    struct REGPACK rp;
+    rp.r_ax = 0x1130;
+    rp.r_bx = bh << 8;
+    intr(0x10, &rp);
+    return (unsigned char far*)MK_FP(rp.r_es, rp.r_bp);
+}
+
+/* Fill in the font variables of the copy at segment seg (ours or the resident one) */
+#define AT(seg, var, type) (*(type far*)MK_FP(seg, (unsigned)&(var)))
+void apply_font(unsigned seg, int type) {
+    AT(seg, font_type, unsigned char) = type;
+    AT(seg, cell_w, unsigned) = (type == FONT_9X16) ? 9 : 8;
+    AT(seg, cell_h, unsigned) = (type == FONT_8X8) ? 8 : 16;
+    if (type == FONT_8X8) {
+        AT(seg, font, unsigned char far*) = rom_font(3);
+        AT(seg, font_hi, unsigned char far*) = rom_font(4);
+    } else {
+        AT(seg, font, unsigned char far*) = rom_font(6);
+        AT(seg, alt9, unsigned char far*) = rom_font(7);
+    }
 }
 
 int main(int argc, char* argv[]) {
     void interrupt (*cur)(void) = getvect(0x10);
-    char far* their_sig = (char far*)MK_FP(FP_SEG(cur), (unsigned)signature);
+    unsigned rseg = FP_SEG(cur);
+    char far* their_sig = (char far*)MK_FP(rseg, (unsigned)signature);
     int installed = (_fstrcmp(their_sig, (char far*)signature) == 0);
-    struct REGPACK rp;
+    int type, new_type = -1;
+
+    set_cfg_path(argc > 0 ? argv[0] : NULL);
 
     if (argc > 1 && (argv[1][1] == 'u' || argv[1][1] == 'U')) {
         if (!installed) { printf("HCTEXT is not loaded.\n"); return 1; }
@@ -378,18 +498,31 @@ int main(int argc, char* argv[]) {
             printf("HCTEXT can't unload: another program hooked INT 10h after it.\n");
             return 1;
         }
-        setvect(0x10, *(void interrupt (* far*)(void))MK_FP(FP_SEG(cur), (unsigned)&old10));
-        _dos_freemem(*(unsigned far*)MK_FP(FP_SEG(cur), (unsigned)&my_psp));
+        setvect(0x10, AT(rseg, old10, vecptr));
+        _dos_freemem(AT(rseg, my_psp, unsigned));
         printf("HCTEXT unloaded.\n");
         return 0;
     }
-    if (argc > 1) { usage(); return 0; }
-    if (installed) { printf("HCTEXT is already loaded (HCTEXT /U unloads it).\n"); return 1; }
+    if (argc > 1 && (argv[1][1] == 'f' || argv[1][1] == 'F') && argv[1][2] == ':') {
+        new_type = parse_font(argv[1] + 3);
+        if (new_type < 0) { printf("Unknown font '%s'.\n\n", argv[1] + 3); usage(); return 1; }
+        save_cfg(new_type);
+    } else if (argc > 1) { usage(); return 0; }
 
-    rp.r_ax = 0x1130;                   /* ROM 8x16 font */
-    rp.r_bx = 0x0600;
-    intr(0x10, &rp);
-    font = (unsigned char far*)MK_FP(rp.r_es, rp.r_bp);
+    if (installed) {
+        if (new_type < 0) { printf("HCTEXT is already loaded (HCTEXT /U unloads it).\n"); return 1; }
+        apply_font(rseg, new_type);
+        if (AT(rseg, active, unsigned char)) AT(rseg, relayout, unsigned char) = 1;
+        printf("HCTEXT font is now %s.\n", font_names[new_type]);
+        return 0;
+    }
+
+    type = (new_type >= 0) ? new_type : load_cfg();
+    if (type < 0) {                     /* first run: write the default settings */
+        type = FONT_8X16;
+        save_cfg(type);
+    }
+    apply_font(_DS, type);
 
     my_psp = _psp;
     stack_top = (unsigned)(own_stack + OWN_STACK);
@@ -397,7 +530,9 @@ int main(int argc, char* argv[]) {
     setvect(0x10, int10);
     check_mode();
 
-    printf("HCTEXT v" VERSION " loaded. Text now works in VESA hi-colour modes.\n");
+    printf("HCTEXT v" VERSION " loaded, %s font. Text now works in VESA hi-colour modes.\n",
+           font_names[type]);
+    fflush(stdout);                     /* keep() exits without flushing */
     _dos_freemem(*(unsigned far*)MK_FP(_psp, 0x2C));    /* environment */
     keep(0, (_DS - _psp) + (_SP >> 4) + 1);
     return 0;
